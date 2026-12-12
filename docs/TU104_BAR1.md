@@ -43,3 +43,16 @@ On the same 10de:1e84 / 1458:4001 board and kernel, an earlier build of this cha
 | USB BAR3 | 0xf812040000 | 0x11fdf40000 | 64 KiB |
 
 All four ranges fit the new bridge window without overlap. The original PCI command values were restored. The module unloaded cleanly and xHCI returned on the next normal boot. This run verified allocation with `runtime_engines=0`. It did not check CUDA, tensor speed, live xHCI rebind, or CPU access through the enlarged mapping. A normal boot on this system uses a separate BAR1 service.
+
+### Physical runtime result on the same board
+
+With the same PCI settings and kernel, commit `5950eb20da02751f6e3aa8f44ef8943d78dcf716` completed first open using the 580.178.04 Turing GSP firmware and matching userspace. The driver used `runtime_engines=1`, `uvm_sysfs_compat=1` and `unlock_tensor_fp32_acc=0`. The external resize service, gpu_unlock and stock NVIDIA modules were disabled for the isolated boot. The allocation matched the table above. Both BAR0/BAR1 readback pairs matched, including the page at offset `0x101f81000` in the 8 GiB identity window.
+
+```text
+TU104 BAR1 upper page verified (offset, mapped bytes) 101f81000 200000000 0 0
+BAR1 window: VRAM 1:1 (bytes, PD1, PD0, root) 200000000 1f3bfe000 1f3bee000 1f7454000
+```
+
+CUDA passed a 64 MiB round trip and seven checked transform and matrix multiply runs. A 5,632 MiB VRAM workload completed 538 verified sweeps in 30.07 seconds with zero errors. PyTorch ResNet-18 passed its CPU reference check. llama.cpp offloaded all 25 Qwen2.5-0.5B layers. The two CPU probes sample the mapping and do not exhaustively test every page.
+
+The workload returned zero. The launcher then attempted direct `rmmod` while the device was still bound, and the overall script exited 1. The driver had logged that DMA ownership pins the module until GPU unbind. See the unbind-before-unload ordering in `tools/dev_reload.sh`. The system returned to its normal driver and xHCI through a reboot. Live teardown after compute and live xHCI rebind remain unverified.
