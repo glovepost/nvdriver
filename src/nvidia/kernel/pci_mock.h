@@ -132,6 +132,7 @@ static u32 mock_usb_config[16];
 static u16 mock_usb_cmd;
 static int mock_usb_releases, mock_usb_assigns, mock_usb_stuck_bar, mock_usb_fail_bar;
 static bool mock_usb_move;
+static int mock_usb_writes, mock_usb_write_fail_at;
 static struct pci_dev *pci_get_slot(unsigned int bus, unsigned int devfn)
 {
     assert(bus == current->bus && devfn == PCI_DEVFN(PCI_SLOT(current->devfn), 2));
@@ -171,8 +172,6 @@ static bool rebar_assign_leaves_bar3_unset;
 static bool rebar_assign_fail_once;
 static bool rebar_assign_zeroes_bar1_flags,rebar_assign_zeroes_bar3_flags;
 int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
-static int fls(unsigned long x){int r=0;while(x){x>>=1;r++;}return r;}
-static void clear_bit(int nr,unsigned long *addr){*addr &= ~(1UL<<nr);}
 #define PCI_HEADER_TYPE_NORMAL 0
 #define PCI_EXT_CAP_ID_REBAR 0x15
 #define X86_FEATURE_HYPERVISOR 1
@@ -218,6 +217,8 @@ static int pci_write_config_word(struct pci_dev *p,int where,u16 val)
     assert(where==PCI_COMMAND);
     if (p==mock_usb) {
         assert(p->dev.locked && !p->driver && !p->enables);
+        if (++mock_usb_writes == mock_usb_write_fail_at)
+            return -EIO;
         mock_usb_cmd=val;
         return 0;
     }
@@ -270,6 +271,18 @@ static int pci_resize_resource(struct pci_dev *p,int bar,int size){
  p->resource[bar].end=p->resource[bar].start+((1ULL<<20)<<size)-1;
  return 0;
 }
+#ifdef NV_RS_PCI_RESIZE_EXCLUDE_BARS
+/* Only the adapter sees the new API. Keep the three-argument mock available
+ * to tests exercising its preconditions directly. */
+static int mock_resize_exclude_bars(struct pci_dev *p, int bar, int size, int exclude)
+{
+    assert(exclude == 0);
+    /* The four-argument API can release an assigned BAR during rollback. */
+    p->resource[bar].flags |= IORESOURCE_UNSET;
+    return pci_resize_resource(p, bar, size);
+}
+#define pci_resize_resource mock_resize_exclude_bars
+#endif
 static void pci_assign_unassigned_bus_resources(unsigned int bus){
  (void)bus;rebar_assign_calls++;
  bool fail_this = !rebar_assign_fail_once || rebar_assign_calls == 1;

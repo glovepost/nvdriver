@@ -4,6 +4,8 @@ The read-only module parameter `tu104_bar1_override` defaults to off. It opts in
 
 ## Scope and behavior
 
+The probe in `src/nvidia/kernel/pci_rebar.rs` owns the size selection, board checks, USB-C device lock and PCI reference, and rollback. The C adapter reads Linux fields and invokes PCI APIs. The override requires GPU function 0. Both experimental options leave the ordinary ReBAR path unchanged when the override is disabled.
+
 The original 256 MiB aperture already matches the largest size in the observed PCI mask `0x1c0`. The implementation follows the XVE VSEC checks and FB size convention in the MIT-licensed [geforce-bar1-resize](https://github.com/noon-at-cgn/geforce-bar1-resize) 0.2 utility. The field encodes log2 of the size in 64 MiB units. The override advertises additional sizes. Linux still owns address allocation.
 
 The driver checks the board, VSEC and ReBAR layout, current BARs, display ownership and memory claims. It skips the override on a detected hypervisor, with bus mastering enabled, or when the host preserves firmware assignments. With memory decode disabled it verifies the override and the widened mask `0x3fc0`, then requests exactly 8 GiB. A successful assignment keeps the override active for the enlarged BAR. Module unload does not restore the original size. Do not combine this experiment with an external BAR resize service.
@@ -17,6 +19,8 @@ The separate `tu104_quiesced_usb` parameter defaults to off. It only applies dur
 Only use this in an isolated boot with the USB-C port empty, power held at D0, and xHCI detached and prevented from rebinding until the layout is verified. The controller must have no bus mastering, users, active driver or child resource claims. Both of its BARs must share the original BAR1 window. The driver takes the sibling device lock without waiting, checks config space against the kernel resources, disables controller memory decode and releases only those two assignments. Linux assigns the resources during bridge resizing. The driver checks both controller BARs before restoring decode. If a controller BAR cannot be recovered, keep the controller unbound and return to a normal boot.
 
 ## Validation
+
+The Rust refactor has only been tested offline. The physical results below describe earlier builds with the resize transaction in C.
 
 - Run `sh tools/test_pci_bridge.sh` for the PCI fixtures, including rejected devices, missing permissions, readback, insufficient space and failed reassignment.
 - Run the full offline suite with `bash tools/validate_all.sh --offline` including the guest adapter tests. A VFIO guest can exercise an existing mapping. Only a bare-metal trial tests host PCI allocation.
