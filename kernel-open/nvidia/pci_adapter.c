@@ -4,6 +4,9 @@
 #include "pci_mock.h"
 #else
 #include <linux/pci.h>
+#ifdef CONFIG_X86_64
+#include <asm/processor.h>
+#endif
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/version.h>
@@ -87,6 +90,232 @@ module_param(enable_resizable_bar, bool, 0444);
 MODULE_PARM_DESC(enable_resizable_bar, "Automatically resize PCIe BAR1 to the largest supported ReBAR aperture (default: 1; skipped on primary boot display or framebuffer-claimed BAR1)");
 #endif
 
+/* TU104 XVE VSEC v1. Scope the experiment to the observed 8 GiB board.
+ * The override expands the advertised sizes only. Linux still owns BAR
+ * placement. Do not change the physical function from a passthrough guest.
+ * Layout and checks adapted from geforce-bar1-resize 0.2 (MIT). */
+#define TU104_FB_OVERRIDE 0x610
+#define TU104_BAR1_CTL 0xbc0
+#define TU104_STOCK_SIZES 0x1c0
+#define TU104_WIDE_SIZES 0x3fc0
+#define TU104_8G 13
+
+static bool tu104_bar1_override;
+#ifndef NV_RS_PCI_HOST_FIXTURE
+module_param(tu104_bar1_override, bool, 0444);
+MODULE_PARM_DESC(tu104_bar1_override, "Experimental bare-metal BAR1 expansion on 10de:1e84/1458:4001 (default off)");
+#endif
+
+static bool tu104_read(struct pci_dev *pdev, int offset, u32 *value)
+{
+    return pci_read_config_dword(pdev, offset, value) == PCIBIOS_SUCCESSFUL &&
+           *value != U32_MAX;
+}
+
+static bool tu104_candidate(struct pci_dev *pdev, int bar1, int bar3, u32 *saved)
+{
+    u32 v;
+
+#if defined(CONFIG_X86_64) || defined(NV_RS_PCI_TEST_REBAR)
+    if (boot_cpu_has(X86_FEATURE_HYPERVISOR))
+        return false;
+#else
+    return false;
+#endif
+    if (pdev->vendor != 0x10de || pdev->device != 0x1e84 ||
+        pdev->subsystem_vendor != 0x1458 || pdev->subsystem_device != 0x4001 ||
+        pdev->hdr_type != PCI_HEADER_TYPE_NORMAL || pdev->is_virtfn ||
+        bar1 != 1 || bar3 != 3 || !pci_is_pcie(pdev))
+        return false;
+
+    return pci_find_vsec_capability(pdev, 0x10de, 1) == 0x600 &&
+           pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_REBAR) == 0xbb0 &&
+           tu104_read(pdev, 0x600, &v) && (v & 0xfffff) == 0x1000b &&
+           tu104_read(pdev, 0x604, &v) && v == 0x02410001 &&
+           tu104_read(pdev, 0x60c, &v) && (v & 0xffffeff8) == 0x800 &&
+           tu104_read(pdev, 0xbb8, &v) && ((v >> 5) & 7) >= 2 &&
+           tu104_read(pdev, 0xbbc, &v) && (v >> 4) == TU104_STOCK_SIZES &&
+           tu104_read(pdev, TU104_BAR1_CTL, &v) && (v & 0x3f07) == 0x801 &&
+           tu104_read(pdev, TU104_FB_OVERRIDE, saved) && !(*saved & ~0x1003U);
+}
+
+static bool tu104_set_override(struct pci_dev *pdev, int bar1, u32 saved, bool enable)
+{
+    /* Bits 11:7 are EN and log2(VRAM / 64 MiB). Preserve link settings. */
+    u32 value = enable ? saved | 0x800 | (7 << 7) : saved;
+    u32 check;
+
+    return pci_write_config_dword(pdev, TU104_FB_OVERRIDE, value) == PCIBIOS_SUCCESSFUL &&
+           tu104_read(pdev, TU104_FB_OVERRIDE, &check) && check == value &&
+           pci_rebar_get_possible_sizes(pdev, bar1) ==
+               (enable ? TU104_WIDE_SIZES : TU104_STOCK_SIZES);
+}
+
+static bool tu104_bar_matches(struct pci_dev *pdev, int bar)
+{
+    u32 low, high;
+    int offset = 0x10 + 4 * bar;
+
+    return (pci_resource_flags(pdev, bar) & (IORESOURCE_UNSET | IORESOURCE_MEM_64 | IORESOURCE_MEM)) ==
+               (IORESOURCE_MEM_64 | IORESOURCE_MEM) &&
+           pci_resource_start(pdev, bar) &&
+           !(pci_resource_start(pdev, bar) & (pci_resource_len(pdev, bar) - 1)) &&
+           tu104_read(pdev, offset, &low) && (low & 0xf) == 0xc &&
+           tu104_read(pdev, offset + 4, &high) &&
+           (((u64)high << 32) | (low & ~0xfU)) == pci_resource_start(pdev, bar);
+}
+
+static bool tu104_layout_matches(struct pci_dev *pdev, int bar1, int bar3, int size)
+{
+    u32 ctl;
+
+    return tu104_read(pdev, TU104_BAR1_CTL, &ctl) && (ctl & 0x3f07) == ((u32)size << 8 | 1) &&
+           pci_resource_len(pdev, bar1) == (1ULL << (20 + size)) &&
+           pci_resource_len(pdev, bar3) == (32ULL << 20) &&
+           tu104_bar_matches(pdev, bar1) && tu104_bar_matches(pdev, bar3);
+}
+
+/* An opt-in, same-slot exception for the 1458:4001 TU104 USB-C controller.
+ * Its prefetchable BARs can pin the small firmware bridge window. Only the
+ * owner may detach xHCI, outside the GPU driver. Never wait for a second
+ * device mutex from probe. Keep the function locked until assignment and
+ * readback finish so a concurrent driver probe cannot consume moved BARs. */
+static bool tu104_quiesced_usb;
+#ifndef NV_RS_PCI_HOST_FIXTURE
+module_param(tu104_quiesced_usb, bool, 0444);
+MODULE_PARM_DESC(tu104_quiesced_usb, "Include the already unbound TU104 USB-C function in BAR1 reassignment (default off)");
+#endif
+
+struct tu104_usb_window {
+    struct pci_dev *dev;
+    u16 command;
+    unsigned long flags[2];
+};
+
+/* XHCI function 2 has a different BAR layout from the GPU. */
+static const int tu104_usb_bars[] = { 0, 3 };
+static const resource_size_t tu104_usb_lengths[] = { 256 << 10, 64 << 10 };
+
+static bool tu104_usb_valid_bar(struct pci_dev *usb, int i)
+{
+    int bar = tu104_usb_bars[i];
+    struct resource *res = &usb->resource[bar];
+
+    return res->parent && !res->child && !(res->flags & IORESOURCE_BUSY) &&
+           (res->flags & IORESOURCE_PREFETCH) &&
+           resource_size(res) == tu104_usb_lengths[i] && tu104_bar_matches(usb, bar);
+}
+
+static void tu104_usb_put(struct pci_dev *usb)
+{
+    device_unlock(&usb->dev);
+    pci_dev_put(usb);
+}
+
+/* Restore metadata cleared by a failed bridge assignment. Try both BARs
+ * even if one fails. Never enable decode over an unverified address. */
+static bool tu104_usb_finish(struct tu104_usb_window *window)
+{
+    struct pci_dev *usb = window->dev;
+    bool ok = true;
+    u16 check;
+    int i;
+
+    if (!usb)
+        return true;
+    for (i = 0; i < 2; ++i) {
+        int bar = tu104_usb_bars[i];
+        struct resource *res = &usb->resource[bar];
+
+        if (!res->parent) {
+            struct resource saved = { .flags = window->flags[i], .end = tu104_usb_lengths[i] - 1 };
+
+            nv_rs_pci_restore_cleared_bar_metadata(usb, bar, &saved);
+            if (resource_size(res) != tu104_usb_lengths[i] || pci_assign_resource(usb, bar))
+                ok = false;
+        }
+        if (!tu104_usb_valid_bar(usb, i))
+            ok = false;
+    }
+    if (ok && pci_dev_is_disconnected(usb))
+        ok = false;
+    if (ok && (window->command & PCI_COMMAND_MEMORY))
+        ok = pci_write_config_word(usb, PCI_COMMAND, window->command) == PCIBIOS_SUCCESSFUL;
+    if (ok)
+        ok = pci_read_config_word(usb, PCI_COMMAND, &check) == PCIBIOS_SUCCESSFUL &&
+             check == window->command;
+    if (!ok)
+        dev_err(&usb->dev, "nvidia_rs: USB-C BAR restoration failed; keep xHCI unbound\n");
+    else
+        dev_info(&usb->dev, "nvidia_rs: TU104 USB-C resources verified\n");
+    tu104_usb_put(usb);
+    window->dev = NULL;
+    return ok;
+}
+
+static bool tu104_usb_prepare(struct pci_dev *gpu, int bar1, struct tu104_usb_window *window)
+{
+    struct pci_dev *usb;
+    u16 check;
+    int i;
+
+    if (!tu104_quiesced_usb)
+        return true;
+    if (PCI_FUNC(gpu->devfn))
+        return false;
+    usb = pci_get_slot(gpu->bus, PCI_DEVFN(PCI_SLOT(gpu->devfn), 2));
+    if (!usb)
+        return false;
+    if (!device_trylock(&usb->dev)) {
+        pci_dev_put(usb);
+        return false;
+    }
+    if (usb->vendor != gpu->vendor || usb->device != 0x1ad8 ||
+        usb->subsystem_vendor != gpu->subsystem_vendor ||
+        usb->subsystem_device != gpu->subsystem_device || usb->class != 0x0c0330 ||
+        usb->driver || pci_is_enabled(usb) || pci_dev_is_disconnected(usb) ||
+        usb->current_state != PCI_D0 || usb->is_virtfn ||
+        pci_read_config_word(usb, PCI_COMMAND, &window->command) != PCIBIOS_SUCCESSFUL ||
+        (window->command & PCI_COMMAND_MASTER))
+        goto refuse;
+
+    for (i = 0; i < 2; ++i) {
+        struct resource *res = &usb->resource[tu104_usb_bars[i]];
+
+        if (!tu104_usb_valid_bar(usb, i) || res->parent != gpu->resource[bar1].parent)
+            goto refuse;
+        window->flags[i] = res->flags;
+    }
+
+    /* From here on even a partial failure must pass through finish(). */
+    window->dev = usb;
+    if ((window->command & PCI_COMMAND_MEMORY) &&
+        pci_write_config_word(usb, PCI_COMMAND, window->command & ~PCI_COMMAND_MEMORY))
+        return false;
+    if (pci_read_config_word(usb, PCI_COMMAND, &check) ||
+        check != (window->command & ~PCI_COMMAND_MEMORY))
+        return false;
+    for (i = 0; i < 2; ++i) {
+        int bar = tu104_usb_bars[i];
+
+        pci_release_resource(usb, bar);
+        if (usb->resource[bar].parent)
+            return false;
+    }
+    dev_info(&usb->dev, "nvidia_rs: TU104 idle USB-C resources released for PCI reassignment\n");
+    return true;
+
+refuse:
+    tu104_usb_put(usb);
+    return false;
+}
+
+static int tu104_unsafe_layout(struct pci_dev *pdev)
+{
+    dev_err(&pdev->dev, "nvidia_rs: TU104 BAR layout uncertain, leaving memory decode off\n");
+    return -EIO;
+}
+
 static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
 {
 #if defined(NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE) && IS_ENABLED(CONFIG_VIDEO)
@@ -168,6 +397,7 @@ struct nv_rs_pci {
     resource_size_t bar2_length;
     void __iomem *bar1;
     resource_size_t bar1_length;
+    bool tu104_bar1_expanded;
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
@@ -585,6 +815,7 @@ static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 {
     struct nv_rs_pci *p;
+    bool tu104_expanded = false;
     int error;
     if (!out) return -EINVAL;
     *out = NULL;
@@ -881,6 +1112,14 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                 int requested = fls(sizes) - 1;
                 int old_size = pci_rebar_bytes_to_size(bar1_len);
                 struct pci_host_bridge *host = pci_find_host_bridge(pdev->bus);
+                u32 saved_override = 0;
+                bool expand = tu104_bar1_override && sizes == TU104_STOCK_SIZES &&
+                              old_size == 8 && host && !host->preserve_config &&
+                              tu104_candidate(pdev, bar1, bar3, &saved_override) &&
+                              tu104_layout_matches(pdev, bar1, bar3, old_size);
+
+                if (expand)
+                    requested = TU104_8G;
                 if (old_size >= 0 && requested > old_size && (!host || !host->preserve_config)) {
                     if (nv_rs_pci_is_primary_display(pdev) ||
                         pdev->resource[bar1].child != NULL ||
@@ -893,16 +1132,40 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                         struct resource orig_bar1 = pdev->resource[bar1], orig_bar3 = pdev->resource[bar3];
                         bool release_bar3 = pci_resource_len(pdev, bar3) != 0 &&
                                             !(pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET);
+                        struct tu104_usb_window usb_window = { 0 };
                         bool resized = false;
 
                         if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) != PCIBIOS_SUCCESSFUL) {
                             dev_warn(&pdev->dev,
                                      "nvidia_rs: failed to read PCI_COMMAND; skipping BAR1 ReBAR resize\n");
+                        } else if (expand && (cmd & PCI_COMMAND_MASTER)) {
+                            dev_warn(&pdev->dev, "nvidia_rs: skipping TU104 override with bus mastering active\n");
                         } else if (pci_write_config_word(pdev, PCI_COMMAND,
                                                          cmd & ~PCI_COMMAND_MEMORY) != PCIBIOS_SUCCESSFUL) {
                             dev_warn(&pdev->dev,
                                      "nvidia_rs: failed to disable PCI_COMMAND_MEMORY; skipping BAR1 ReBAR resize\n");
                         } else {
+                            if (expand) {
+                                u16 status;
+
+                                if (pci_read_config_word(pdev, PCI_COMMAND, &status) != PCIBIOS_SUCCESSFUL ||
+                                    (status & (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)))
+                                    goto restore_command;
+                                if (!tu104_set_override(pdev, bar1, saved_override, true) ||
+                                    !tu104_layout_matches(pdev, bar1, bar3, old_size)) {
+                                    dev_warn(&pdev->dev, "nvidia_rs: TU104 override readback failed\n");
+                                    if (!tu104_set_override(pdev, bar1, saved_override, false) ||
+                                        !tu104_layout_matches(pdev, bar1, bar3, old_size))
+                                        return tu104_unsafe_layout(pdev);
+                                    goto restore_command;
+                                }
+                                if (!tu104_usb_prepare(pdev, bar1, &usb_window)) {
+                                    dev_warn(&pdev->dev, "nvidia_rs: TU104 USB-C unavailable for reassignment\n");
+                                    goto finish_expansion;
+                                }
+                                /* No partial expansion on a bridge space failure. */
+                                sizes = 1UL << requested;
+                            }
                             pci_release_resource(pdev, bar1);
                             if (release_bar3)
                                 pci_release_resource(pdev, bar3);
@@ -958,6 +1221,25 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                                     dev_warn(&pdev->dev,
                                              "nvdriver: BAR1 remained unassigned after ReBAR resize attempt\n");
                             }
+finish_expansion:
+                            if (expand) {
+                                bool usb_ok = tu104_usb_finish(&usb_window);
+
+                                if (tu104_layout_matches(pdev, bar1, bar3, old_size)) {
+                                    if (!tu104_set_override(pdev, bar1, saved_override, false) ||
+                                        !tu104_layout_matches(pdev, bar1, bar3, old_size))
+                                        return tu104_unsafe_layout(pdev);
+                                    dev_warn(&pdev->dev, "nvidia_rs: TU104 BAR1 expansion rolled back\n");
+                                } else if (!tu104_layout_matches(pdev, bar1, bar3, TU104_8G)) {
+                                    return tu104_unsafe_layout(pdev);
+                                } else {
+                                    tu104_expanded = true;
+                                    dev_info(&pdev->dev, "nvidia_rs: TU104 BAR1 expanded to 8 GiB\n");
+                                }
+                                if (!usb_ok)
+                                    return tu104_unsafe_layout(pdev);
+                            }
+restore_command:
                             if (pci_write_config_word(pdev, PCI_COMMAND, cmd) != PCIBIOS_SUCCESSFUL) {
                                 dev_err(&pdev->dev,
                                         "nvidia_rs: failed to restore PCI_COMMAND (0x%04x) after BAR1 ReBAR resize; failing probe\n",
@@ -974,6 +1256,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     p = kzalloc(sizeof(*p), GFP_KERNEL);
     if (!p) return -ENOMEM;
     p->pdev = pci_dev_get(pdev);
+    p->tu104_bar1_expanded = tu104_expanded;
     error = pci_enable_device_mem(pdev);
     if (error) goto fail_reference;
     error = pci_request_region(pdev, 0, "nvidia_rs");
@@ -1448,6 +1731,11 @@ int nv_rs_pci_bar1_bytes(struct nv_rs_pci *p, u64 *bytes)
     return 0;
 #endif
 }
+bool nv_rs_pci_tu104_bar1_expanded(struct nv_rs_pci *p)
+{
+    return p && p->tu104_bar1_expanded;
+}
+
 int nv_rs_pci_bar1_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
     int error = 0;
