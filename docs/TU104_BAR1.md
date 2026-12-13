@@ -20,7 +20,7 @@ Only use this in an isolated boot with the USB-C port empty, power held at D0, a
 
 ## Validation
 
-The Rust refactor has only been tested offline. The physical results below describe earlier builds with the resize transaction in C.
+The first three physical results below cover the original C implementation. The final section covers the Rust probe, including GPU unbind and module unload after compute.
 
 - Run `sh tools/test_pci_bridge.sh` for the PCI fixtures, including rejected devices, missing permissions, readback, insufficient space and failed reassignment.
 - Run the full offline suite with `bash tools/validate_all.sh --offline` including the guest adapter tests. A VFIO guest can exercise an existing mapping. Only a bare-metal trial tests host PCI allocation.
@@ -48,7 +48,7 @@ On the same 10de:1e84 / 1458:4001 board and kernel, an earlier build of this cha
 
 All four ranges fit the new bridge window without overlap. The original PCI command values were restored. The module unloaded cleanly and xHCI returned on the next normal boot. This run verified allocation with `runtime_engines=0`. It did not check CUDA, tensor speed, live xHCI rebind, or CPU access through the enlarged mapping. A normal boot on this system uses a separate BAR1 service.
 
-### Physical runtime result on the same board
+### Physical runtime result with the original C probe
 
 With the same PCI settings and kernel, commit `5950eb20da02751f6e3aa8f44ef8943d78dcf716` completed first open using the 580.178.04 Turing GSP firmware and matching userspace. The driver used `runtime_engines=1`, `uvm_sysfs_compat=1` and `unlock_tensor_fp32_acc=0`. The external resize service, gpu_unlock and stock NVIDIA modules were disabled for the isolated boot. The allocation matched the table above. Both BAR0/BAR1 readback pairs matched, including the page at offset `0x101f81000` in the 8 GiB identity window.
 
@@ -59,4 +59,14 @@ BAR1 window: VRAM 1:1 (bytes, PD1, PD0, root) 200000000 1f3bfe000 1f3bee000 1f74
 
 CUDA passed a 64 MiB round trip and seven checked transform and matrix multiply runs. A 5,632 MiB VRAM workload completed 538 verified sweeps in 30.07 seconds with zero errors. PyTorch ResNet-18 passed its CPU reference check. llama.cpp offloaded all 25 Qwen2.5-0.5B layers. The two CPU probes sample the mapping and do not exhaustively test every page.
 
-The workload returned zero. The launcher then attempted direct `rmmod` while the device was still bound, and the overall script exited 1. The driver had logged that DMA ownership pins the module until GPU unbind. See the unbind-before-unload ordering in `tools/dev_reload.sh`. The system returned to its normal driver and xHCI through a reboot. Live teardown after compute and live xHCI rebind remain unverified.
+The workload returned zero. The launcher then attempted direct `rmmod` while the device was still bound, and the overall script exited 1. The driver had logged that DMA ownership pins the module until GPU unbind. The system returned to its normal driver and xHCI through a reboot.
+
+### Physical runtime and teardown with the Rust probe
+
+Commit `824d57e3ea960e2c1fc35f5aa2884917699df2ed` ran on the same RTX 2070 SUPER (`10de:1e84`, subsystem `1458:4001`) under Linux `7.3.7-2-cachyos` with the same isolated boot, 580.178.04 firmware and userspace, and tensor unlocking disabled. The Rust probe expanded BAR1 from 256 MiB to 8 GiB. The four resource ranges matched the table above. Both CPU checks passed, including offset `0x101f81000` in the `0x200000000`-byte identity window.
+
+CUDA passed the 64 MiB round trip and seven transform and matrix multiply runs. The 5,632 MiB test completed 538 verified sweeps in 30.06 seconds with zero errors. ResNet-18 matched its CPU reference within the test tolerance. llama.cpp offloaded 25 of 25 layers.
+
+Following the ordering in `tools/dev_reload.sh`, the launcher unbound the GPU from `nvidia_rs`, confirmed a zero module reference count and unloaded the module. The GPU and USB BAR ranges were unchanged after unload. The trial exited zero. NVIDIA 620.85.02 and xHCI returned on the next normal boot. Live xHCI rebind and USB-C peripheral operation were not tested.
+
+Function 3 logged an I²C timeout before the resize, also seen on both adjacent normal boots. The runtime repeated the earlier RM and UVM query statuses and deprecated workqueue warning. No GPU Xid or kernel oops was observed.
